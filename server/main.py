@@ -2,7 +2,23 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
 from pydantic import BaseModel
+from datetime import datetime, timedelta
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
+
+# Per-category supplier lead times (business days)
+CATEGORY_LEAD_TIMES = {
+    'circuit boards': 14,
+    'sensors': 7,
+    'actuators': 10,
+    'controllers': 12,
+    'power supplies': 9,
+}
+
+def get_lead_time(category: str) -> int:
+    return CATEGORY_LEAD_TIMES.get(category.lower(), 10)
+
+# In-memory store for submitted restocking orders
+submitted_restocking_orders: list = []
 
 app = FastAPI(title="Factory Inventory Management System")
 
@@ -119,6 +135,18 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockingOrderItem(BaseModel):
+    sku: str
+    name: str
+    category: str
+    warehouse: str
+    quantity: int
+    unit_cost: float
+
+class RestockingOrderRequest(BaseModel):
+    budget: float
+    items: List[RestockingOrderItem]
 
 # API endpoints
 @app.get("/")
@@ -303,6 +331,176 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+@app.get("/api/restocking/recommendations")
+def get_restocking_recommendations(budget: float = 0):
+    """Return budget-optimised restocking recommendations.
+
+    Priority: items with increasing demand trend that are at or below reorder
+    point come first (urgency=2), then items in the adequate zone with
+    increasing trend (urgency=1). A second pass adds any critically low items
+    not covered by demand forecasts. Items are sorted urgency-desc then
+    demand-delta-desc before greedy budget allocation.
+    """
+    inv_by_sku = {item['sku']: item for item in inventory_items}
+    candidates = []
+    seen_skus: set = set()
+
+    # First pass: cross-reference demand forecasts with inventory
+    for forecast in demand_forecasts:
+        sku = forecast['item_sku']
+        if sku in seen_skus:
+            continue
+        inv_item = inv_by_sku.get(sku)
+        if not inv_item:
+            continue
+
+        qty = inv_item['quantity_on_hand']
+        reorder = inv_item['reorder_point']
+        unit_cost = inv_item['unit_cost']
+
+        if qty <= reorder:
+            urgency = 2  # critical — below reorder threshold
+        elif qty <= reorder * 1.5:
+            urgency = 1  # adequate but climbing demand
+        else:
+            urgency = 0
+
+        if not ((forecast['trend'] == 'increasing' and urgency >= 1) or urgency == 2):
+            continue
+
+        demand_delta = forecast['forecasted_demand'] - forecast['current_demand']
+        target_qty = max(forecast['forecasted_demand'], reorder * 2)
+        recommended_qty = max(0, target_qty - qty)
+        if recommended_qty == 0:
+            continue
+
+        candidates.append({
+            'sku': sku,
+            'name': inv_item['name'],
+            'category': inv_item['category'],
+            'warehouse': inv_item['warehouse'],
+            'qty_on_hand': qty,
+            'reorder_point': reorder,
+            'unit_cost': unit_cost,
+            'recommended_qty': recommended_qty,
+            'estimated_cost': round(recommended_qty * unit_cost, 2),
+            'urgency': urgency,
+            'demand_delta': demand_delta,
+            'trend': forecast['trend'],
+            'lead_time_days': get_lead_time(inv_item['category']),
+        })
+        seen_skus.add(sku)
+
+    # Second pass: critically low items not covered by any demand forecast
+    for inv_item in inventory_items:
+        sku = inv_item['sku']
+        if sku in seen_skus:
+            continue
+        qty = inv_item['quantity_on_hand']
+        reorder = inv_item['reorder_point']
+        if qty > reorder:
+            continue
+
+        recommended_qty = max(0, reorder * 2 - qty)
+        if recommended_qty == 0:
+            continue
+
+        unit_cost = inv_item['unit_cost']
+        candidates.append({
+            'sku': sku,
+            'name': inv_item['name'],
+            'category': inv_item['category'],
+            'warehouse': inv_item['warehouse'],
+            'qty_on_hand': qty,
+            'reorder_point': reorder,
+            'unit_cost': unit_cost,
+            'recommended_qty': recommended_qty,
+            'estimated_cost': round(recommended_qty * unit_cost, 2),
+            'urgency': 2,
+            'demand_delta': 0,
+            'trend': 'stable',
+            'lead_time_days': get_lead_time(inv_item['category']),
+        })
+        seen_skus.add(sku)
+
+    candidates.sort(key=lambda x: (-x['urgency'], -x['demand_delta']))
+
+    # Greedy budget allocation — fill items until budget is exhausted
+    remaining = budget
+    selected = []
+    for item in candidates:
+        if remaining <= 0:
+            break
+        if item['estimated_cost'] <= remaining:
+            selected.append(item)
+            remaining -= item['estimated_cost']
+        else:
+            # Partial: buy as many units as the remaining budget allows
+            affordable_qty = int(remaining / item['unit_cost'])
+            if affordable_qty > 0:
+                partial = dict(item)
+                partial['recommended_qty'] = affordable_qty
+                partial['estimated_cost'] = round(affordable_qty * item['unit_cost'], 2)
+                selected.append(partial)
+                remaining -= partial['estimated_cost']
+            break
+
+    total_cost = round(sum(i['estimated_cost'] for i in selected), 2)
+    return {
+        'budget': budget,
+        'total_recommended_cost': total_cost,
+        'budget_remaining': round(budget - total_cost, 2),
+        'items': selected,
+    }
+
+
+@app.post("/api/restocking/orders")
+def submit_restocking_order(request: RestockingOrderRequest):
+    """Submit a restocking order. Expected delivery is today + the longest
+    per-category lead time across all requested items."""
+    if not request.items:
+        raise HTTPException(status_code=400, detail="No items provided")
+
+    max_lead_time = max(get_lead_time(item.category) for item in request.items)
+    now = datetime.now()
+    expected_delivery = (now + timedelta(days=max_lead_time)).strftime('%Y-%m-%d')
+
+    order_id = f"RST-{len(submitted_restocking_orders) + 1:03d}"
+    total_cost = sum(item.quantity * item.unit_cost for item in request.items)
+
+    order = {
+        "id": order_id,
+        "submitted_at": now.isoformat(),
+        "budget": request.budget,
+        "items": [
+            {
+                "sku": item.sku,
+                "name": item.name,
+                "category": item.category,
+                "warehouse": item.warehouse,
+                "quantity": item.quantity,
+                "unit_cost": item.unit_cost,
+                "total_cost": round(item.quantity * item.unit_cost, 2),
+                "lead_time_days": get_lead_time(item.category),
+            }
+            for item in request.items
+        ],
+        "total_cost": round(total_cost, 2),
+        "status": "Processing",
+        "lead_time_days": max_lead_time,
+        "expected_delivery": expected_delivery,
+    }
+
+    submitted_restocking_orders.append(order)
+    return order
+
+
+@app.get("/api/restocking/orders")
+def get_submitted_restocking_orders():
+    """Return all submitted restocking orders."""
+    return submitted_restocking_orders
+
 
 if __name__ == "__main__":
     import uvicorn
